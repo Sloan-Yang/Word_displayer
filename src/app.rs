@@ -352,6 +352,8 @@ pub struct App {
     // 外观
     drifting: bool,
     drift_speed: f32,
+    orbiting: bool,
+    orbit_speed: f32,
     /// 用户选的主题模式（自动 / 亮 / 暗）
     theme_mode: ThemeMode,
     /// 当前生效的主题，由 `theme_mode` 每帧解算得到
@@ -455,6 +457,8 @@ impl App {
             focus_search: false,
             drifting: true,
             drift_speed: 1.0,
+            orbiting: true,
+            orbit_speed: 1.0,
             theme_mode: ThemeMode::Auto,
             theme: Theme::Light,
             applied_theme: None,
@@ -1002,6 +1006,7 @@ impl eframe::App for App {
             || !self.sim.is_settled()
             || self.auto_fit
             || self.drifting
+            || self.orbiting
             || self.hovered.is_some()
             || self.monitor_snap_frames > 0
         {
@@ -1586,6 +1591,12 @@ impl App {
             .default_open(false)
             .show(ui, |ui| {
                 if !self.is_globe() {
+                    ui.checkbox(&mut self.orbiting, "轨道旋转");
+                    if self.orbiting {
+                        ui.add(
+                            egui::Slider::new(&mut self.orbit_speed, 0.2..=2.5).text("旋转速度"),
+                        );
+                    }
                     ui.checkbox(&mut self.drifting, "气泡漂浮");
                     if self.drifting {
                         ui.add(
@@ -1841,16 +1852,21 @@ impl App {
         // 底图已经由 paint_window_frame 铺在整个圆上了，这里不用再画一层
 
         // ---- 物理迭代 ----
+        let dt = ui.input(|i| i.stable_dt).clamp(1.0 / 120.0, 1.0 / 20.0);
         if !self.sim.is_settled() {
             // 还在铺开：跑退火布局，每帧多走两步收敛快一点
             for _ in 0..2 {
                 self.sim.step();
             }
-        } else if self.drifting {
-            // 已经定型：转成气泡漂浮。用真实帧间隔，掉帧时也不会变慢
-            self.sim.drift = self.drift_speed;
-            let dt = ui.input(|i| i.stable_dt).clamp(1.0 / 120.0, 1.0 / 20.0);
-            self.sim.drift_step(dt);
+        } else {
+            if self.drifting {
+                // 已经定型：转成气泡漂浮。用真实帧间隔，掉帧时也不会变慢
+                self.sim.drift = self.drift_speed;
+                self.sim.drift_step(dt);
+            }
+            if self.orbiting && self.hovered.is_none() && self.selected.is_none() {
+                self.sim.orbit_step(dt, self.orbit_speed);
+            }
         }
 
         // 力导向会把图铺得比初始撒点大好几倍，所以在收敛过程中一直跟拍，

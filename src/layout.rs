@@ -31,6 +31,10 @@ const WANDER_ACCEL: f32 = 3.2;
 const DAMPING: f32 = 0.94;
 /// 限速，世界单位/秒。K 是 62，所以横穿一条边要七八秒
 const MAX_SPEED: f32 = 7.0;
+/// 整张词图绕中心缓慢转动，一周约 4 分钟。
+const ORBIT_RADIANS_PER_SECOND: f32 = 0.026;
+const ORBIT_RADIAL_AMPLITUDE: f32 = 5.0;
+const ORBIT_RADIAL_FREQUENCY: f32 = 0.45;
 /// 斥力倍率。碰撞已经保证不重叠了，斥力只用来把团摊开，所以压得比较低
 const REPULSION: f32 = 0.35;
 /// 气泡之间留一点缝，看起来不至于糊在一起
@@ -92,6 +96,8 @@ pub struct Sim {
     wander_rate: Vec<f32>,
     /// 漂浮速度倍率，0 表示完全静止
     pub drift: f32,
+    orbit_elapsed: f32,
+    orbit_radial: Vec<f32>,
     /// 每个节点连标签在内占的地方
     extents: Vec<Extent>,
 }
@@ -129,6 +135,14 @@ impl Sim {
             }
         }
 
+        let orbit_radial = ids
+            .iter()
+            .map(|&id| {
+                let phase = hash01(id ^ 0xA529_731D) * std::f32::consts::TAU;
+                ORBIT_RADIAL_AMPLITUDE * phase.sin()
+            })
+            .collect();
+
         Sim {
             ids,
             local,
@@ -148,6 +162,8 @@ impl Sim {
                 .map(|i| 0.12 + hash01(i as u32 ^ 0x5BF0_3635) * 0.30)
                 .collect(),
             drift: 1.0,
+            orbit_elapsed: 0.0,
+            orbit_radial,
             extents,
         }
     }
@@ -307,6 +323,42 @@ impl Sim {
         for _ in 0..2 {
             self.resolve_collisions(true);
         }
+    }
+
+    /// 围绕词图中心缓慢环绕，并给每个节点错相的径向呼吸。
+    /// 标签保持正向；连线和命中坐标随真实节点坐标同步移动。
+    pub fn orbit_step(&mut self, dt: f32, speed: f32) {
+        if self.pos.is_empty() || self.pinned.is_some() || speed <= 0.0 {
+            return;
+        }
+        let angle = ORBIT_RADIANS_PER_SECOND * dt * speed;
+        let (sin, cos) = angle.sin_cos();
+        let rotate = |v: Vec2| Vec2::new(v.x * cos - v.y * sin, v.x * sin + v.y * cos);
+        self.orbit_elapsed += dt * speed;
+
+        for component in &mut self.comps {
+            component.anchor = rotate(component.anchor);
+        }
+        for i in 0..self.pos.len() {
+            let rotated = rotate(self.pos[i].to_vec2());
+            let phase = hash01(self.ids[i] ^ 0xA529_731D) * std::f32::consts::TAU;
+            let radial = ORBIT_RADIAL_AMPLITUDE
+                * (self.orbit_elapsed * ORBIT_RADIAL_FREQUENCY + phase).sin();
+            let delta = radial - self.orbit_radial[i];
+            self.orbit_radial[i] = radial;
+            let offset = if rotated.length_sq() > 1e-4 {
+                rotated.normalized() * delta
+            } else {
+                Vec2::ZERO
+            };
+            self.pos[i] = Pos2::ZERO + rotated + offset;
+            self.vel[i] = rotate(self.vel[i]);
+            self.force_ema[i] = rotate(self.force_ema[i]);
+            self.wander[i] += angle;
+        }
+
+        // 标签始终水平，旋转后其包围盒可能相交，继续使用现有碰撞约束。
+        self.resolve_collisions(false);
     }
 
     /// 一条边的理想长度。固定值不行 —— 胶囊本身就有一两百个单位宽，
@@ -847,6 +899,65 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn orbiting_keeps_nodes_in_their_slots_without_label_overlap() {
+        let ids: Vec<u32> = (0..13).collect();
+        let edges: Vec<(u32, u32)> = (1..12).map(|i| (0, i)).collect();
+        let extents = vec![
+            Extent {
+                half: Vec2::new(46.0, 12.0),
+                off_y: 6.0,
+            };
+            ids.len()
+        ];
+        let mut baseline = Sim::new(ids.clone(), edges.clone(), extents.clone());
+        let mut sim = Sim::new(ids, edges, extents);
+        while !baseline.is_settled() {
+            baseline.step();
+        }
+        while !sim.is_settled() {
+            sim.step();
+        }
+
+        let orbit_start = sim.comps[1].anchor;
+        for _ in 0..900 {
+            baseline.drift_step(1.0 / 30.0);
+            sim.drift_step(1.0 / 30.0);
+            sim.orbit_step(1.0 / 30.0, 1.0);
+        }
+
+        assert!((sim.comps[1].anchor - orbit_start).length() > 10.0);
+        let baseline_overflow = (0..baseline.len())
+            .map(|i| {
+                let component = &baseline.comps[baseline.comp_of[i] as usize];
+                (baseline.pos[i].to_vec2() - component.anchor).length() - component.radius
+            })
+            .fold(f32::NEG_INFINITY, f32::max);
+        for i in 0..sim.len() {
+            let component = &sim.comps[sim.comp_of[i] as usize];
+            let distance = (sim.pos[i].to_vec2() - component.anchor).length();
+            assert!(
+                distance - component.radius <= baseline_overflow + 24.0,
+                "node {i} moved too far from its slot: {distance} > {}",
+                component.radius + baseline_overflow + 24.0
+            );
+            for j in i + 1..sim.len() {
+                let delta = sim.box_center(j) - sim.box_center(i);
+                let need_x = sim.extents[i].half.x + sim.extents[j].half.x;
+                let need_y = sim.extents[i].half.y + sim.extents[j].half.y;
+                assert!(
+                    delta.x.abs() >= need_x * 0.95 || delta.y.abs() >= need_y * 0.95,
+                    "rotating labels {i} and {j} overlap: {delta:?}"
+                );
+            }
+        }
+
+        let before_drag = sim.pos.clone();
+        sim.pinned = Some(0);
+        sim.orbit_step(1.0 / 30.0, 1.0);
+        assert_eq!(sim.pos, before_drag);
     }
 
     /// 一堆互不相连的词应该排成一个圆盘：宽高相当，且中间不能是空的。
